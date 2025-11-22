@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:dio/dio.dart';
 import 'package:stream_chat/src/core/api/responses.dart';
 import 'package:stream_chat/src/core/error/error.dart';
@@ -18,10 +20,7 @@ class AuthInterceptor extends QueuedInterceptor {
   final TokenManager _tokenManager;
 
   @override
-  Future<void> onRequest(
-    RequestOptions options,
-    RequestInterceptorHandler handler,
-  ) async {
+  Future<void> onRequest(RequestOptions options, RequestInterceptorHandler handler) async {
     late Token token;
     try {
       token = await _tokenManager.loadToken();
@@ -35,10 +34,7 @@ class AuthInterceptor extends QueuedInterceptor {
       return handler.reject(dioError, true);
     }
     final params = {'user_id': token.userId};
-    final headers = {
-      'Authorization': token.rawValue,
-      'stream-auth-type': token.authType.name,
-    };
+    final headers = {'Authorization': token.rawValue, 'stream-auth-type': token.authType.name};
     options
       ..queryParameters.addAll(params)
       ..headers.addAll(headers);
@@ -46,16 +42,26 @@ class AuthInterceptor extends QueuedInterceptor {
   }
 
   @override
-  void onError(
-    DioException exception,
-    ErrorInterceptorHandler handler,
-  ) async {
+  void onError(DioException exception, ErrorInterceptorHandler handler) async {
     final data = exception.response?.data;
-    if (data == null || data is! Map<String, dynamic>) {
+    Map<String, dynamic>? parsedData;
+
+    if (data is Map<String, dynamic>) {
+      parsedData = data;
+    } else if (data is String) {
+      try {
+        final decoded = jsonDecode(data);
+        if (decoded is Map<String, dynamic>) parsedData = decoded;
+      } catch (_) {
+        return handler.next(exception);
+      }
+    }
+
+    if (parsedData == null) {
       return handler.next(exception);
     }
 
-    final error = ErrorResponse.fromJson(data);
+    final error = ErrorResponse.fromJson(parsedData);
     if (error.code == ChatErrorCode.tokenExpired.code) {
       if (_tokenManager.isStatic) return handler.next(exception);
       await _tokenManager.loadToken(refresh: true);
