@@ -89,6 +89,7 @@ class StreamMessageListView extends StatefulWidget {
     this.showUnreadIndicator = true,
     this.unreadIndicatorBuilder,
     this.markReadWhenAtTheBottom = true,
+    this.anchorUnreadMessagesSeparatorToEntry = false,
     this.messageBuilder,
     this.parentMessageBuilder,
     this.parentMessage,
@@ -234,6 +235,24 @@ class StreamMessageListView extends StatefulWidget {
 
   /// If true will mark channel as read when the user scrolls to the bottom of the list
   final bool markReadWhenAtTheBottom;
+
+  /// If true, the unread messages separator is anchored to the read position
+  /// captured when the channel is opened, instead of following the live read
+  /// state.
+  ///
+  /// The separator is placed above the first message received after that entry
+  /// checkpoint and is recomputed against the live message list, so messages
+  /// arriving while the chat is open appear below the separator (and create it
+  /// if you entered with everything already read). Marking the channel read
+  /// never moves the anchor, so the separator is not erased.
+  ///
+  /// As a side effect, the channel is marked read on entry (so the unread badge
+  /// clears immediately) without removing the separator. Use this to show a
+  /// "New messages" separator that tracks live arrivals while still clearing
+  /// the unread badge as soon as the chat is opened.
+  ///
+  /// Defaults to false, preserving the live (read-driven) separator behavior.
+  final bool anchorUnreadMessagesSeparatorToEntry;
 
   /// Parent message in case of a thread
   final Message? parentMessage;
@@ -395,6 +414,12 @@ class _StreamMessageListViewState extends State<StreamMessageListView> {
 
   Message? _firstUnreadMessage;
 
+  /// Last read message id captured when the channel is opened, used to anchor
+  /// the unread separator when [StreamMessageListView.anchorUnreadMessagesSeparatorToEntry]
+  /// is enabled. A `null` value means everything below the oldest loaded message
+  /// is considered after the checkpoint.
+  String? _entryLastReadMessageId;
+
   @override
   void initState() {
     super.initState();
@@ -420,8 +445,17 @@ class _StreamMessageListViewState extends State<StreamMessageListView> {
       _messageNewListener?.cancel();
       _userReadListener?.cancel();
 
-      unreadCount = streamChannel?.channel.state?.unreadCount ?? 0;
-      _firstUnreadMessage = streamChannel?.getFirstUnreadMessage();
+      if (widget.anchorUnreadMessagesSeparatorToEntry) {
+        // Anchor the separator to the read position at entry, before it gets
+        // marked read below, and compute the separator from that checkpoint.
+        _entryLastReadMessageId =
+            streamChannel?.channel.state?.currentUserRead?.lastReadMessageId;
+        _firstUnreadMessage = _entryAnchoredFirstUnreadMessage();
+        unreadCount = _entryAnchoredUnreadCount();
+      } else {
+        unreadCount = streamChannel?.channel.state?.unreadCount ?? 0;
+        _firstUnreadMessage = streamChannel?.getFirstUnreadMessage();
+      }
 
       initialIndex = getInitialIndex(
         widget.initialScrollIndex,
@@ -446,7 +480,9 @@ class _StreamMessageListViewState extends State<StreamMessageListView> {
         if (event.message?.parentId == widget.parentMessage?.id &&
             event.message!.user!.id ==
                 streamChannel!.channel.client.state.currentUser!.id) {
-          setState(() => unreadCount = 0);
+          if (!widget.anchorUnreadMessagesSeparatorToEntry) {
+            setState(() => unreadCount = 0);
+          }
 
           WidgetsBinding.instance.addPostFrameCallback((_) {
             _scrollController?.jumpTo(
@@ -457,11 +493,23 @@ class _StreamMessageListViewState extends State<StreamMessageListView> {
       });
 
       _userReadListener = streamChannel!.channel.state?.readStream.listen(
-        (event) => setState(() {
-          unreadCount = streamChannel!.channel.state?.unreadCount ?? 0;
-          _firstUnreadMessage = streamChannel?.getFirstUnreadMessage();
-        }),
+        (event) {
+          // When anchored to the entry checkpoint the separator depends only on
+          // that checkpoint and the message list, not on the live read state,
+          // so marking the channel read does not move or erase it.
+          if (widget.anchorUnreadMessagesSeparatorToEntry) return;
+          setState(() {
+            unreadCount = streamChannel!.channel.state?.unreadCount ?? 0;
+            _firstUnreadMessage = streamChannel?.getFirstUnreadMessage();
+          });
+        },
       );
+
+      if (widget.anchorUnreadMessagesSeparatorToEntry && unreadCount > 0) {
+        // The checkpoint is captured above; mark the channel read now so the
+        // unread badge clears on entry. The anchored separator stays in place.
+        streamChannel!.channel.markRead();
+      }
 
       if (_isThreadConversation) {
         streamChannel!.getReplies(widget.parentMessage!.id);
@@ -528,6 +576,14 @@ class _StreamMessageListViewState extends State<StreamMessageListView> {
 
   Widget _buildListView(List<Message> data) {
     messages = data;
+
+    if (widget.anchorUnreadMessagesSeparatorToEntry) {
+      // Recompute against the live message list so messages arriving while the
+      // chat is open appear below (or create) the separator. The anchor stays
+      // fixed at the entry checkpoint.
+      _firstUnreadMessage = _entryAnchoredFirstUnreadMessage();
+      unreadCount = _entryAnchoredUnreadCount();
+    }
 
     for (var index = 0; index < messages.length; index++) {
       messagesIndex[messages[index].id] = index;
@@ -910,6 +966,55 @@ class _StreamMessageListViewState extends State<StreamMessageListView> {
         widget.unreadMessagesSeparatorBuilder?.call(context, unreadCount) ??
             UnreadMessagesSeparator(unreadCount: unreadCount);
     return unreadMessagesSeparator;
+  }
+
+  /// First message from another user received after the entry checkpoint
+  /// ([_entryLastReadMessageId]), used to anchor the unread separator when
+  /// [StreamMessageListView.anchorUnreadMessagesSeparatorToEntry] is enabled.
+  Message? _entryAnchoredFirstUnreadMessage() {
+    final stateMessages = streamChannel?.channel.state?.messages;
+    if (stateMessages == null || stateMessages.isEmpty) return null;
+
+    final currentUserId = streamChannel?.channel.client.state.currentUser?.id;
+
+    for (var i = _entryCheckpointStartIndex(stateMessages);
+        i < stateMessages.length;
+        i++) {
+      final message = stateMessages[i];
+      if (_isAnchoredUnreadMessage(message, currentUserId)) return message;
+    }
+    return null;
+  }
+
+  /// Number of messages from other users received after the entry checkpoint.
+  int _entryAnchoredUnreadCount() {
+    final stateMessages = streamChannel?.channel.state?.messages;
+    if (stateMessages == null || stateMessages.isEmpty) return 0;
+
+    final currentUserId = streamChannel?.channel.client.state.currentUser?.id;
+
+    var count = 0;
+    for (var i = _entryCheckpointStartIndex(stateMessages);
+        i < stateMessages.length;
+        i++) {
+      if (_isAnchoredUnreadMessage(stateMessages[i], currentUserId)) count++;
+    }
+    return count;
+  }
+
+  int _entryCheckpointStartIndex(List<Message> stateMessages) {
+    final lastReadId = _entryLastReadMessageId;
+    if (lastReadId == null) return 0;
+    final lastReadIndex =
+        stateMessages.indexWhere((message) => message.id == lastReadId);
+    return lastReadIndex == -1 ? 0 : lastReadIndex + 1;
+  }
+
+  bool _isAnchoredUnreadMessage(Message message, String? currentUserId) {
+    if (message.isDeleted) return false;
+    if (message.user?.id == currentUserId) return false;
+    return message.type == MessageType.regular ||
+        message.type == MessageType.reply;
   }
 
   Future<void> _paginateData(
