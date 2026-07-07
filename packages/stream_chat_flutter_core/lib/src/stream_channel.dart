@@ -318,13 +318,15 @@ class StreamChannelState extends State<StreamChannel> {
       return state;
     }
 
-    return channel.query(
+    final state = await channel.query(
       messagesPagination: PaginationParams(
         idAround: messageId,
         limit: limit,
       ),
       preferOffline: preferOffline,
     );
+    _restoreUpToDateIfLatestLoaded();
+    return state;
   }
 
   Future<ChannelState?> _queryAtTimestamp({
@@ -336,13 +338,34 @@ class StreamChannelState extends State<StreamChannel> {
     channel.state!.isUpToDate = false;
     channel.state!.truncate();
 
-    return channel.query(
+    final state = await channel.query(
       messagesPagination: PaginationParams(
         createdAtAround: timestamp.toUtc(),
         limit: limit,
       ),
       preferOffline: preferOffline,
     );
+    _restoreUpToDateIfLatestLoaded();
+    return state;
+  }
+
+  // After anchoring at a message/timestamp, the channel is only truly "not
+  // up to date" when newer messages weren't loaded. When the anchored page
+  // already reaches the channel's most recent message, restore isUpToDate so
+  // live `message.new` events append to the list instead of being dropped
+  // (otherwise incoming messages never render until the user scrolls down).
+  void _restoreUpToDateIfLatestLoaded() {
+    final state = channel.state;
+    if (state == null || state.isUpToDate) return;
+
+    final newestLoaded = state.messages.lastOrNull;
+    if (newestLoaded == null) return;
+
+    final lastMessageAt = state.channelState.channel?.lastMessageAt;
+    if (lastMessageAt == null ||
+        !newestLoaded.createdAt.isBefore(lastMessageAt)) {
+      state.isUpToDate = true;
+    }
   }
 
   ///

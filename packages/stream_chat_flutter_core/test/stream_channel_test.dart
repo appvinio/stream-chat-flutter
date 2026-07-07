@@ -421,6 +421,100 @@ void main() {
     },
   );
 
+  group('restore isUpToDate after anchored query', () {
+    Future<StreamChannelState> _pumpAndGetState(
+      WidgetTester tester,
+      MockChannel mockChannel,
+    ) async {
+      StreamChannelState? channelState;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: StreamChannel(
+              channel: mockChannel,
+              child: Builder(
+                builder: (context) {
+                  channelState = StreamChannel.of(context);
+                  return const Text('Child Widget');
+                },
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(channelState, isNotNull);
+      return channelState!;
+    }
+
+    MockChannel _mockChannelAnchoredAt({
+      required DateTime newestLoadedAt,
+      required DateTime lastMessageAt,
+    }) {
+      final mockChannel = MockChannel();
+      when(() => mockChannel.cid).thenReturn('test:channel');
+      // Prevent _maybeInitChannel from running an anchored query during init.
+      when(() => mockChannel.state.unreadCount).thenReturn(0);
+      when(
+        () => mockChannel.query(
+          messagesPagination: any(named: 'messagesPagination'),
+          preferOffline: any(named: 'preferOffline'),
+        ),
+      ).thenAnswer((_) async => ChannelState());
+
+      // The anchored query left the channel not up to date.
+      when(() => mockChannel.state.isUpToDate).thenReturn(false);
+      when(() => mockChannel.state.messages).thenReturn([
+        Message(
+          id: 'm1',
+          createdAt: newestLoadedAt.subtract(const Duration(minutes: 5)),
+        ),
+        Message(id: 'm2', createdAt: newestLoadedAt),
+      ]);
+      when(() => mockChannel.state.channelState).thenReturn(
+        ChannelState(
+          channel:
+              ChannelModel(cid: 'test:channel', lastMessageAt: lastMessageAt),
+        ),
+      );
+
+      return mockChannel;
+    }
+
+    testWidgets(
+      'restores isUpToDate when the anchored page reaches the newest message',
+      (tester) async {
+        final lastMessageAt = DateTime.utc(2024, 1, 1, 12);
+        final mockChannel = _mockChannelAnchoredAt(
+          newestLoadedAt: lastMessageAt,
+          lastMessageAt: lastMessageAt,
+        );
+
+        final streamChannel = await _pumpAndGetState(tester, mockChannel);
+        await streamChannel.loadChannelAtMessage('m1');
+
+        verify(() => mockChannel.state.isUpToDate = true).called(1);
+      },
+    );
+
+    testWidgets(
+      'keeps isUpToDate false when newer messages were not loaded',
+      (tester) async {
+        final mockChannel = _mockChannelAnchoredAt(
+          newestLoadedAt: DateTime.utc(2024, 1, 1, 11),
+          lastMessageAt: DateTime.utc(2024, 1, 1, 12),
+        );
+
+        final streamChannel = await _pumpAndGetState(tester, mockChannel);
+        await streamChannel.loadChannelAtMessage('m1');
+
+        verifyNever(() => mockChannel.state.isUpToDate = true);
+      },
+    );
+  });
+
   group('getFirstUnreadMessage', () {
     final mockChannel = MockChannel();
     tearDownAll(mockChannel.dispose);

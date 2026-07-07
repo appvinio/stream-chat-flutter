@@ -40,6 +40,13 @@ class NonInitializedMockChannel extends Mock implements Channel {
 }
 
 class MockChannel extends NonInitializedMockChannel {
+  MockChannel() {
+    // A channel is up to date by default; tests exercising the anchored-query
+    // path override this to false. Set here (not in MockChannelState) to avoid
+    // nesting a `when()` inside another `when(() => mockChannel.state...)`.
+    when(() => state.isUpToDate).thenReturn(true);
+  }
+
   ChannelClientState? _state;
 
   @override
